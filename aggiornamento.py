@@ -6,6 +6,7 @@ import time
 from functools import lru_cache
 
 import cv2
+import numpy as np
 import requests
 
 try:
@@ -27,11 +28,18 @@ TTS_VOICE = "im_nicola"
 TTS_SPEED = 1.0
 
 ENABLE_VOICE_INPUT = True
-VOICE_PORT = 5006  # porta su cui il Raspberry manda l'audio del microfono
+VOICE_PORT = 6000  # porta UDP su cui arriva lo stream del ReSpeaker (stesso --port dello sender)
 WHISPER_MODEL = "small"
 WHISPER_DEVICE = "cuda"  # "cpu" se la GPU serve tutta all'LLM
 WHISPER_COMPUTE = "int8_float16"  # su cpu viene usato int8 in automatico
-TTS_DEVICE = None  
+TTS_DEVICE = None
+
+# Camera del Raspberry: stream MJPEG (streamCamera.py). Ne prendo un fotogramma solo quando serve
+USE_PI_CAMERA = True
+PI_STREAM_URL = "http://100.100.61.49:8080/stream"  # IP del Raspberry
+PI_CAMERA_TIMEOUT = 8
+IMAGE_ALWAYS = False  # True = allega una foto a ogni domanda, non solo quando dici "guarda", "vedi"...
+ENABLE_LOCAL_WEBCAM = not USE_PI_CAMERA  # finestra e webcam del PC (anche come ripiego)
 
 stop_event = threading.Event()
 frame_lock = threading.Lock()
@@ -195,6 +203,33 @@ def encode_frame(frame):
     return base64.b64encode(buffer).decode("ascii")
 
 
+def fetch_pi_frame():
+    """Prende un fotogramma dallo stream MJPEG del Raspberry. Frame OpenCV, o None se qualcosa va storto."""
+    jpeg = None
+    try:
+        with session.get(PI_STREAM_URL, stream=True, timeout=PI_CAMERA_TIMEOUT) as resp:
+            if resp.status_code != 200:
+                print(f"[Camera Pi]: errore {resp.status_code}")
+                return None
+            buf = b""
+            for chunk in resp.iter_content(chunk_size=16384):
+                buf += chunk
+                start = buf.find(b"\xff\xd8")
+                if start != -1:
+                    end = buf.find(b"\xff\xd9", start)
+                    if end != -1:
+                        jpeg = buf[start : end + 2]
+                        break
+                if len(buf) > 5_000_000:
+                    break
+    except requests.RequestException as exc:
+        print(f"[Camera Pi]: {exc}")
+        return None
+    if jpeg is None:
+        return None
+    return cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+
+
 def keyboard_loop(prompt_q):
     while not stop_event.is_set():
         try:
@@ -208,9 +243,11 @@ def keyboard_loop(prompt_q):
 
 def main():
     global current_frame
-    t = threading.Thread(target=webcam_loop, daemon=True)
-    t.start()
-    time.sleep(0.2)
+    t = None
+    if ENABLE_LOCAL_WEBCAM:
+        t = threading.Thread(target=webcam_loop, daemon=True)
+        t.start()
+        time.sleep(0.2)
 
     # Il modello Kokoro si carica in background: non ritarda l'avvio
     tts = None
@@ -284,7 +321,7 @@ def main():
 
             prompt_lower = prompt.lower()
             search = needs_search(prompt_lower)
-            vision = needs_vision(prompt_lower)
+            vision = IMAGE_ALWAYS or needs_vision(prompt_lower)
 
             final_prompt = prompt
             if search:
@@ -295,8 +332,15 @@ def main():
             user_content_full = final_prompt
             slim_text = final_prompt
             if vision:
-                with frame_lock:
-                    frame = current_frame
+                frame = None
+                if USE_PI_CAMERA:
+                    print("[IA]: chiedo la foto al Raspberry...")
+                    frame = fetch_pi_frame()
+                    if frame is None:
+                        print("[IA]: la camera del Raspberry non risponde.")
+                if frame is None:
+                    with frame_lock:
+                        frame = current_frame
                 if frame is None:
                     print("Attendendo il primo fotogramma...")
                     continue
@@ -312,7 +356,7 @@ def main():
                     {"type": "text", "text": final_prompt},
                 ]
                 slim_text = f"[immagine webcam allegata] {final_prompt}"
-                print("[IA]: analizzo la webcam...")
+                print("[IA]: analizzo l'immagine...")
             else:
                 print("[IA]: penso alla risposta...")
 
@@ -339,7 +383,8 @@ def main():
             voice.close()
         if tts:
             tts.close()
-        t.join(timeout=2)
+        if t:
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":
